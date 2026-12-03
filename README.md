@@ -116,6 +116,6 @@ The running C program does not call AI services, retrieval frameworks, or anothe
 
 ## Original group information
 
-Repository: `WinnerCX666-BOOP/Comp1028_coursework_X`.
+Repository: `WinnerCX666-BOOP/Comp1028_coursework_X` .
 
 Group members listed in the original repository: Chen Xiang, Liu YiLe, Zhong YiLin and Pan WeiLin.
