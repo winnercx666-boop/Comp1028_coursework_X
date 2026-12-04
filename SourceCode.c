@@ -1401,10 +1401,19 @@ static void searchEngine(SearchIndex *index, SearchResult *last_results,
         }
         if (count > (size_t)requested)
             count = (size_t)requested;
-        puts("Rank\tDocument ID\tFile\tScore");
-        for (size_t rank = 0; rank < count; ++rank)
-            printf("%zu\t%d\t%s\t%zu\n", rank + 1, results[rank].docId,
-                   index->documents[results[rank].docId].filename, results[rank].score);
+int file_width = 8;
+for (size_t rank = 0; rank < count; ++rank) {
+    int width = (int)strlen(index->documents[results[rank].docId].filename) + 2;
+    if (width > file_width)
+        file_width = width;
+}
+
+printf("%-8s%-16s%-*s%s\n", "Rank", "Document ID", file_width, "File", "Score");
+for (size_t rank = 0; rank < count; ++rank) {
+    int id = results[rank].docId;
+    printf("%-8zu%-16d%-*s%zu\n", rank + 1, id, file_width,
+           index->documents[id].filename, results[rank].score);
+}
         memcpy(last_results, results, count * sizeof *results);
         *last_count = count;
         strcpy(last_query, query);
