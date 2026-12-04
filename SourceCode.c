@@ -4,16 +4,16 @@
  * Compile this file alone; no project-specific headers or sources are needed.
  *
  * Standard-C build (collection-list input):
- *   gcc -std=c17 -O2 -Wall -Wextra -Wpedantic statistics_index.c -o statistics_index.exe
+ *   gcc -std=c17 -O2 -Wall -Wextra -Wpedantic SourceCode.c -o statistics_index.exe
  * Optional folder-input build (requires dirent.h):
- *   gcc -DENABLE_DIRECTORY_INPUT -std=c17 -O2 statistics_index.c -o statistics_index.exe
+ *   gcc -DENABLE_DIRECTORY_INPUT -std=c17 -O2 SourceCode.c -o statistics_index.exe
  *
  * Reading order:
  *   1. Shared structures and public function declarations.
  *   2. Collection input and inverted-index construction/search.
  *   3. Statistics display and TXT/CSV reports.
  *   4. Versioned index saving/loading and validation.
- *   5. Console input, the complete 0-9 menu and main().
+ *   5. Console input, the complete 0-9 menu, and benchmark mode.
  */
 
 /*
@@ -1459,8 +1459,234 @@ static void show_menu(void)
     fflush(stdout);
 }
 
-int main(void)
+
+/* Benchmark both algorithms with the same tokens, scoring and tie-break. */
+static size_t linear_search(SearchIndex *index, const char *query,
+                            SearchResult *results, size_t capacity)
 {
+    const char *cursor = query;
+    const char *words[(MAX_QUERY_BYTES + 1) / 2];
+    char query_words[MAX_QUERY_BYTES + 1];
+    char *next = query_words;
+    char word[MAX_TERM_BYTES + 1];
+    size_t word_count = 0;
+    while (next_word(&cursor, word)) {
+        size_t i = 0;
+        while (i < word_count && strcmp(words[i], word) != 0)
+            ++i;
+        if (i == word_count) {
+            size_t length = strlen(word) + 1;
+            words[word_count++] = next;
+            memcpy(next, word, length);
+            next += length;
+        }
+    }
+
+    size_t count = 0;
+    for (size_t id = 0; id < index->doc_count; ++id) {
+        cursor = index->documents[id].content;
+        size_t score = 0;
+        while (word_count && next_word(&cursor, word)) {
+            for (size_t i = 0; i < word_count; ++i) {
+                if (strcmp(words[i], word) == 0) {
+                    ++score;
+                    break;
+                }
+            }
+        }
+        if (score)
+            results[count++] = (SearchResult){(int)id, score};
+    }
+    qsort(results, count, sizeof results[0], compare_results);
+    return count < capacity ? count : capacity;
+}
+
+typedef size_t (*BenchmarkSearch)(SearchIndex *, const char *,
+                                  SearchResult *, size_t);
+
+static volatile size_t benchmark_sink;
+
+static double benchmark_latency(BenchmarkSearch search, SearchIndex *index,
+                                const char *query, SearchResult *results)
+{
+    size_t repetitions = 1;
+    for (;;) {
+        clock_t start = clock();
+        for (size_t i = 0; i < repetitions; ++i)
+            benchmark_sink = search(index, query, results, MAX_DOCUMENTS);
+        clock_t end = clock();
+        if (start == (clock_t)-1 || end == (clock_t)-1 || end < start)
+            return -1.0;
+        double elapsed = (double)(end - start) / CLOCKS_PER_SEC;
+        if (elapsed >= 0.1)
+            return 1e6 * elapsed / (double)repetitions;
+        if (repetitions > SIZE_MAX / 2)
+            return -1.0;
+        repetitions *= 2;
+    }
+}
+
+static double median_of_three(double values[3])
+{
+    if (values[0] > values[1]) {
+        double swap = values[0];
+        values[0] = values[1];
+        values[1] = swap;
+    }
+    if (values[1] > values[2])
+        values[1] = values[2];
+    return values[0] > values[1] ? values[0] : values[1];
+}
+
+static int benchmark_queries(SearchIndex *index, FILE *judgments, double build_ms)
+{
+    enum { K = 5, ROUNDS = 3 };
+    SearchResult linear[MAX_DOCUMENTS], indexed[MAX_DOCUMENTS];
+    char line[MAX_QUERY_BYTES + MAX_DOCUMENTS * 6 + 4];
+    double scan_total = 0, index_total = 0, precision_total = 0, recall_total = 0;
+    size_t query_count = 0, recall_count = 0;
+    size_t index_bytes = sizeof index->buckets;
+    for (size_t bucket = 0; bucket < INDEX_BUCKETS; ++bucket)
+        for (const Term *term = index->buckets[bucket]; term; term = term->next)
+            index_bytes += sizeof *term + strlen(term->word) + 1;
+    index_bytes += index->posting_count * sizeof(Posting);
+    printf("Documents: %zu | Tokens: %zu | Unique terms: %zu | Postings: %zu\n"
+           "Index build: %.3f ms | Index storage (estimated): %zu bytes\n",
+           index->doc_count, index->total_terms, index->term_count,
+           index->posting_count, build_ms, index_bytes);
+    puts("query\tmatches\trelevant\tP@5 A/B\tR@5 A/B\tA scan us\tB index us\tA/B speedup");
+
+    while (fgets(line, sizeof line, judgments)) {
+        if (!strchr(line, '\n') && !feof(judgments))
+            goto invalid_row;
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!*line)
+            continue;
+        char *labels = strchr(line, '\t');
+        if (!labels || labels == line || (size_t)(labels - line) > MAX_QUERY_BYTES)
+            goto invalid_row;
+        *labels++ = '\0';
+
+        unsigned char relevant[MAX_DOCUMENTS] = {0};
+        size_t relevant_count = 0;
+        for (char *id = strtok(labels, " "); id; id = strtok(NULL, " ")) {
+            long document;
+            if (!parse_number(id, 1, (long)index->doc_count, &document) ||
+                relevant[document - 1])
+                goto invalid_row;
+            relevant[document - 1] = 1;
+            ++relevant_count;
+        }
+
+        size_t count = linear_search(index, line, linear, MAX_DOCUMENTS);
+        if (count != index_search(index, line, indexed, MAX_DOCUMENTS))
+            goto ranking_mismatch;
+        size_t hits = 0;
+        for (size_t rank = 0; rank < count; ++rank) {
+            if (linear[rank].docId != indexed[rank].docId ||
+                linear[rank].score != indexed[rank].score)
+                goto ranking_mismatch;
+            if (rank < K && relevant[indexed[rank].docId])
+                ++hits;
+        }
+
+        double scan_times[ROUNDS], index_times[ROUNDS];
+        for (size_t round = 0; round < ROUNDS; ++round) {
+            if ((round + query_count) % 2 == 0) {
+                scan_times[round] = benchmark_latency(linear_search, index, line, linear);
+                index_times[round] = benchmark_latency(index_search, index, line, indexed);
+            } else {
+                index_times[round] = benchmark_latency(index_search, index, line, indexed);
+                scan_times[round] = benchmark_latency(linear_search, index, line, linear);
+            }
+            if (scan_times[round] < 0 || index_times[round] < 0) {
+                fputs("Benchmark clock failed.\n", stderr);
+                return 0;
+            }
+        }
+        double scan = median_of_three(scan_times);
+        double indexed_time = median_of_three(index_times);
+        double precision = (double)hits / K;
+        printf("%s\t%zu\t%zu\t%.3f\t", line, count, relevant_count, precision);
+        if (relevant_count) {
+            double recall = (double)hits / (double)relevant_count;
+            printf("%.3f", recall);
+            recall_total += recall;
+            ++recall_count;
+        } else {
+            fputs("N/A", stdout);
+        }
+        printf("\t%.3f\t%.3f\t%.2fx\n", scan, indexed_time, scan / indexed_time);
+        scan_total += scan;
+        index_total += indexed_time;
+        precision_total += precision;
+        ++query_count;
+    }
+    if (ferror(judgments) || !query_count) {
+        fputs("Could not read a nonempty judgment file.\n", stderr);
+        return 0;
+    }
+    printf("Mean latency A/B: %.3f / %.3f us | Speedup: %.2fx\n"
+           "Macro P@5 A/B: %.3f | Macro R@5 A/B: ",
+           scan_total / query_count, index_total / query_count,
+           scan_total / index_total, precision_total / query_count);
+    if (recall_count)
+        printf("%.3f\n", recall_total / recall_count);
+    else
+        puts("N/A");
+    puts("All complete rankings and scores matched.");
+    return 1;
+
+invalid_row:
+    fprintf(stderr, "Invalid judgment row after %zu queries (expected query, TAB, 1-based IDs).\n",
+            query_count);
+    return 0;
+ranking_mismatch:
+    fprintf(stderr, "Ranking or score mismatch for query: %s\n", line);
+    return 0;
+}
+
+static int run_benchmark(const char *collection_path, const char *judgments_path)
+{
+    FILE *judgments = fopen(judgments_path, "r");
+    SearchIndex *index = malloc(sizeof *index);
+    if (!judgments || !index) {
+        fputs("Could not open the judgment file or allocate the benchmark index.\n", stderr);
+        if (judgments)
+            fclose(judgments);
+        free(index);
+        return 1;
+    }
+    index_init(index);
+    char error[256];
+    int ok = collection_load(index, collection_path, error, sizeof error);
+    if (ok) {
+        clock_t start = clock();
+        ok = index_build(index);
+        clock_t end = clock();
+        if (ok && start != (clock_t)-1 && end != (clock_t)-1 && end >= start)
+            ok = benchmark_queries(index, judgments, 1000.0 * (end - start) / CLOCKS_PER_SEC);
+        else {
+            fputs("Could not build or time the index.\n", stderr);
+            ok = 0;
+        }
+    } else {
+        fprintf(stderr, "%s\n", error);
+    }
+    fclose(judgments);
+    index_free(index);
+    free(index);
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 4 && strcmp(argv[1], "--benchmark") == 0)
+        return run_benchmark(argv[2], argv[3]);
+    if (argc != 1) {
+        fprintf(stderr, "Usage: %s [--benchmark COLLECTION_LIST JUDGMENTS_TSV]\n", argv[0]);
+        return 1;
+    }
     SearchIndex *index = malloc(sizeof *index);
     SearchResult *last_results = malloc(MAX_DOCUMENTS * sizeof *last_results);
     if (!index || !last_results) {

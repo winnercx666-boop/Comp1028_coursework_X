@@ -1,0 +1,114 @@
+8.0 Benchmarking & Performance Evaluation
+
+8.1 Experimental setup
+
+Experiment A scans every in-memory document for each query. Experiment B
+uses the application's inverted index and its existing chained hash table
+with 65,537 buckets. Both methods use the same tokenizer, score a document
+by the sum of frequencies of its distinct query terms, and break score ties
+by ascending document ID. Every query is checked for equality of all
+returned document IDs, scores and ranks before timing.
+
+The two deterministic synthetic collections contain 100 and 1,000 documents.
+The workload covers selective, common and absent terms. Relevance judgments
+come from the generated document topics. For the solar query, the relevant
+documents explain solar battery storage. Two documents use the same words
+for paint names and are judged irrelevant. The orchid query targets orchid
+care, and the report query targets documents marked as reports.
+
+Environment: Windows x64, build 26200, AMD Ryzen 9 9955HX3D, GCC 16.2.0,
+C17 with -O2. Search timing includes tokenization, scoring, sorting and
+returning results. Search timing excludes collection I/O and index construction. The equality check warms both methods before measurement.
+For each query and method, the benchmark takes the median of three batch
+means. Each measured batch lasts at least 100 ms according to clock(),
+which measures elapsed time in this Windows runtime. Method order alternates
+by round and query. Index construction is a single measurement per corpus.
+
+8.2 Results
+
+Documents  Tokens   Unique terms  Postings  Build (ms)  Index bytes (estimated)
+      100   17,002           714    16,971       2.000                 817,276
+    1,000  169,102           714   169,071     168.000               3,250,876
+
+A posting represents one distinct term-document pair. The storage estimate
+adds the fixed hash buckets and the requested bytes for term and posting
+allocations. It excludes the document text shared by both methods, allocator
+overhead and temporary query buffers.
+
+The detailed output below shows search latency in microseconds per query.
+Speedup is A latency divided by B latency. The mean gives each query equal
+weight. P@5 divides relevant hits in the first five ranks by five, including
+when fewer than five hits are returned. R@5 divides those hits by all judged
+relevant documents and is undefined for a query with no relevant documents.
+Macro P@5 averages all queries. Macro R@5 averages only defined values.
+
+
+100 documents
+Documents: 100 | Tokens: 17002 | Unique terms: 714 | Postings: 16971
+Index build: 2.000 ms | Index storage (estimated): 817276 bytes
+query	matches	relevant	P@5 A/B	R@5 A/B	A scan us	B index us	A/B speedup
+Solar battery SOLAR!	12	10	0.600	0.300	103.516	0.542	191.10x
+orchid	3	3	0.600	1.000	93.750	0.378	248.24x
+report	75	75	1.000	0.067	93.750	1.244	75.39x
+volcanology	0	0	0.000	N/A	93.750	0.364	257.34x
+Mean latency A/B: 96.191 / 0.632 us | Speedup: 152.25x
+Macro P@5 A/B: 0.550 | Macro R@5 A/B: 0.456
+All complete rankings and scores matched.
+
+1,000 documents
+Documents: 1000 | Tokens: 169102 | Unique terms: 714 | Postings: 169071
+Index build: 168.000 ms | Index storage (estimated): 3250876 bytes
+query	matches	relevant	P@5 A/B	R@5 A/B	A scan us	B index us	A/B speedup
+Solar battery SOLAR!	12	10	0.600	0.300	1054.688	0.771	1368.71x
+orchid	3	3	0.600	1.000	921.875	0.603	1529.52x
+report	750	750	1.000	0.007	937.500	12.329	76.04x
+volcanology	0	0	0.000	N/A	937.500	0.557	1683.29x
+Mean latency A/B: 962.891 / 3.565 us | Speedup: 270.11x
+Macro P@5 A/B: 0.550 | Macro R@5 A/B: 0.436
+All complete rankings and scores matched.
+
+
+8.3 Interpretation
+
+On 100 documents the mean search latency fell from 96.191 to 0.632 us
+(152.25x). On 1,000 documents it fell from 962.891 to 3.565 us (270.11x).
+The linear scan took about ten times as long on the larger collection.
+The vocabulary stayed at 714 terms while the posting count grew nearly
+tenfold. The experiment therefore shows scaling with collection size and
+posting volume for a fixed vocabulary.
+
+For the common query "report", the index processed 75 and 750 candidate
+documents, respectively. Its latency grew from 1.244 to 12.329 us as the
+posting traversal and sorting work increased. "Orchid" matched three
+documents at both sizes. "Volcanology" needed no posting traversal, although
+the existing indexed search still initializes scores and checks document
+slots. Chained hash lookup locates the term before postings are traversed.
+The build also searches each term's linked postings list to consolidate
+frequencies, so longer lists can increase indexing work.
+
+All eight comparisons returned identical full rankings and scores. Both
+methods obtained P@5 = 0.600 for the solar query because the two paint
+entries repeated the query words and outranked the relevant documents.
+Orchid retrieved all three relevant documents, giving R@5 = 1.000 and
+P@5 = 0.600. Report returned five relevant hits in the first five ranks at
+both sizes. Its R@5 fell as the number of relevant documents increased.
+
+The measured speedups apply to this synthetic workload with the corpus
+already in memory. Index construction consumes time and the index uses
+additional memory. Vocabulary size and hash collision behavior were not
+varied independently. Real documents and query distributions may give
+different timing and retrieval-quality results.
+
+Reproduction (from the directory containing the delivered files)
+
+  gcc -std=c17 -O2 -Wall -Wextra -Wpedantic SourceCode.c -o search.exe
+  .\New-BenchmarkCorpus.ps1 -DocumentCount 100
+  .\New-BenchmarkCorpus.ps1 -DocumentCount 1000
+  .\search.exe --benchmark benchmark-100/collection.txt benchmark-100/judgments.tsv
+  .\search.exe --benchmark benchmark-1000/collection.txt benchmark-1000/judgments.tsv
+
+To evaluate another collection, supply a collection list with one document
+path per line and an ASCII TSV judgment file. Each TSV row contains a query,
+a tab, and space-separated 1-based document IDs in collection load order.
+Leave the field after the tab empty for a query with no relevant documents.
+
